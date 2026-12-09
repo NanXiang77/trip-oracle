@@ -276,3 +276,4 @@ schtasks /create /tn "trip-oracle-watch" /tr "C:/.../trip-oracle/run_watch.bat -
   是真实耗时的**上界**（偏大）；填入各站起售时刻后可精化。
 ## 数据快照
 云端采集的数据库保存在 data 分支，data-prev 保留上一份快照。抖音热度由本机每日采集并同步。
+定时采集依赖本机开机、网络可用和有效的抖音登录状态。
