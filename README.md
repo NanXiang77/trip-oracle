@@ -274,3 +274,5 @@ schtasks /create /tn "trip-oracle-watch" /tr "C:/.../trip-oracle/run_watch.bat -
 - 合成数据自检 A1~A4 全部按预期触发，A1 去重生效。
 - 已知限制：`PRESALE_AT` 未填官方起售时刻时，`hours_to_sold` 以"首次观测"为起点，
   是真实耗时的**上界**（偏大）；填入各站起售时刻后可精化。
+## 数据快照
+云端采集的数据库保存在 data 分支，data-prev 保留上一份快照。抖音热度由本机每日采集并同步。
