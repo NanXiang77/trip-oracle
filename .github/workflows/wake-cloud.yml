@@ -2,20 +2,19 @@ name: wake-cloud
 
 # 作用：每天 08:00 和 20:00（北京时间）把云端容器拉起来并确认可用。
 #
-# 为什么不能只 ping /health：
-#   免费档的容器有两种停法——
-#     Sleeping（自动休眠）→ 有请求就会自己启动，ping 有效
-#     Stopped（深度停止）→ 外部请求一律 503，ping 永远叫不醒
-#   所以必须调用 SnapDeploy 的启动接口（POST /containers/{id}/start），
-#   它对接 Stopped 状态同样有效。
+# 2026-12-09 修正：
+#   ① 容器换了 —— 现在是 trip-oracle-v2-dcf89（ID cc5a46b6-6316-470d-a7d3-bcb487153982），
+#      旧域名 trip-oracle-dcf89 已删除，ping 它永远 503。
+#   ② 改用公开唤醒通道 /api/public/wake/{subdomain}，不再需要 SNAPDEPLOY_API_KEY。
+#      旧的 /api/mobile/containers/{id}/start 要求 sd_pat_ 密钥，且旧文档里的
+#      容器 26d95cea 已不存在（调用返回 404），这就是之前"叫不醒"的根因。
 #
-# 需要的仓库 Secrets（Settings → Secrets and variables → Actions）：
-#   SNAPDEPLOY_API_KEY       sd_pat_... 开头的 token（scope: deploy 或 manage）
-#   SNAPDEPLOY_CONTAINER_ID  容器 id，见 snapdeploy.dev 容器详情或 API list
+# 免费档的两种停止状态，这条通道都能拉起来：
+#   Sleeping（15 分钟无访问自动休眠）
+#   Stopped（深度停止，普通请求一律 503）
 #
 # 注意：GitHub 的 cron 用 UTC。00:00 UTC = 08:00 北京，12:00 UTC = 20:00 北京。
-# 高峰期可能延迟几分钟，不影响结果——容器醒来后 WAKE_COLLECT_H
-# 会判断数据是否过期并后台补采。
+# 容器醒来后 WAKE_COLLECT_H=6 会判断数据是否过期并后台补采一轮。
 
 on:
   schedule:
@@ -27,31 +26,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      HEALTH_URL: https://trip-oracle-dcf89.containers.snapdeploy.app/health
-      API_BASE: https://snapdeploy.dev/api/mobile
+      SUBDOMAIN: trip-oracle-v2-dcf89
+      HEALTH_URL: https://trip-oracle-v2-dcf89.containers.snapdeploy.app/health
+      WAKE_URL: https://snapdeploy.dev/api/public/wake
     steps:
-      - name: Start container (works even when Stopped)
-        env:
-          KEY: ${{ secrets.SNAPDEPLOY_API_KEY }}
-          CID: ${{ secrets.SNAPDEPLOY_CONTAINER_ID }}
+      - name: Wake container (public endpoint, no key)
         run: |
-          if [ -z "$KEY" ] || [ -z "$CID" ]; then
-            echo "::warning::缺少 SNAPDEPLOY_API_KEY 或 SNAPDEPLOY_CONTAINER_ID，跳过 start，只做轮询"
-            exit 0
-          fi
-          echo "::group::POST /containers/$CID/start"
-          # 402 = 免费时长用完；403 = token 权限不足；都如实打印，不重试
-          # 注意：SnapDeploy 的 API 用 X-API-Key 认证，不是 Authorization: Bearer
-          code=$(curl -s -o /tmp/start.json -w '%{http_code}' -m 45 \
-                 -X POST "$API_BASE/containers/$CID/start" \
-                 -H "X-API-Key: $KEY" \
+          echo "::group::POST $WAKE_URL/$SUBDOMAIN"
+          code=$(curl -s -o /tmp/wake.json -w '%{http_code}' -m 45 \
+                 -X POST "$WAKE_URL/$SUBDOMAIN" \
                  -H 'Content-Type: application/json' \
+                 -d '{}' \
                  -H 'User-Agent: Mozilla/5.0 trip-oracle-ci/1.0' || true)
           echo "HTTP $code"
-          head -c 400 /tmp/start.json 2>/dev/null || true
+          cat /tmp/wake.json 2>/dev/null || true
           echo "::endgroup::"
-          if [ "$code" = "402" ]; then
-            echo "::error::免费运行时长已用完（402），需要等下个计费周期"
+          if [ "$code" = "404" ]; then
+            echo "::error::容器名不存在，检查 SUBDOMAIN 是否为 trip-oracle-v2-dcf89"
             exit 1
           fi
 
@@ -69,3 +60,14 @@ jobs:
           done
           echo "::error::启动后 8 分钟内仍未就绪，请到 SnapDeploy 看 Logs"
           exit 1
+
+      - name: Smoke-test MCP handshake
+        run: |
+          code=$(curl -s -o /tmp/mcp.txt -w '%{http_code}' -m 30 \
+                 -X POST "https://trip-oracle-v2-dcf89.containers.snapdeploy.app/mcp" \
+                 -H 'Content-Type: application/json' \
+                 -H 'Accept: application/json, text/event-stream' \
+                 -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' || true)
+          echo "MCP HTTP $code"
+          head -c 300 /tmp/mcp.txt 2>/dev/null || true
+          [ "$code" = "200" ] || (echo "::error::MCP 握手失败" && exit 1)

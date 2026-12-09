@@ -1,0 +1,59 @@
+openapi: 3.0.0
+info:
+  title: Trip Oracle - Wake
+  version: 2.0.0
+  description: |
+    唤醒「周末去哪」云端数据服务容器。
+
+    背景：数据服务跑在 SnapDeploy 免费档容器里，15 分钟无人访问会休眠，
+    休眠久了进入 STOPPED。此时查询拥挤度/推荐/预算等工具会失败。
+    本接口在查询失败时先把容器拉起来（约 45~60 秒后可用），再重试查询。
+
+    当前容器：trip-oracle-v2-dcf89
+    容器 ID：cc5a46b6-6316-470d-a7d3-bcb487153982
+    MCP 地址：https://trip-oracle-v2-dcf89.containers.snapdeploy.app/mcp
+
+    使用时机：get_crowd_matrix 等工具返回错误/超时/503 时先调用本接口，
+    然后告诉用户「数据服务正在启动，请稍后再问一次」。
+
+    注意：本站点是 SnapDeploy 的公开唤醒通道，不需要 API Key；
+    旧版用的 /api/mobile/containers/{id}/start 需要 sd_pat_ 密钥，
+    且旧文档里的容器 26d95cea 已不存在，调用会返回 404。
+servers:
+  - url: https://snapdeploy.dev
+    description: SnapDeploy 公开唤醒通道
+paths:
+  /api/public/wake/trip-oracle-v2-dcf89:
+    post:
+      operationId: wake_container
+      summary: 唤醒云端数据服务
+      description: |
+        触发容器唤醒。接口立即返回，容器约 45~60 秒完成启动。
+        返回 status=RUNNING 表示容器本来就在运行，可直接重试数据查询；
+        返回 status=STARTING 表示已受理，等待后重试。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: {}
+      responses:
+        '200':
+          description: 唤醒已受理，或容器本就在运行
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: Container wake initiated
+                  status:
+                    type: string
+                    example: RUNNING
+                  containerId:
+                    type: string
+                    example: cc5a46b6-6316-470d-a7d3-bcb487153982
+        '404':
+          description: 容器名不存在（检查 subdomain 是否为 trip-oracle-v2-dcf89）
