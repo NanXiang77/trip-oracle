@@ -44,11 +44,25 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 采集（余票 + 天气，无热度）
+      - name: 准备百度指数（可选，取决于 secret 是否配置）
+        env:
+          BAIDU_COOKIE: ${{ secrets.BAIDU_COOKIE }}
+        run: |
+          if [ -z "$BAIDU_COOKIE" ]; then
+            echo "::warning::未配置 BAIDU_COOKIE，本次跳过热度（只采余票+天气）"
+            echo "SKIP_HEAT=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          pip install --quiet qdata && echo "qdata 已安装"
+          mkdir -p data
+          printf '%s' "$BAIDU_COOKIE" > data/baidu_cookie.txt
+          echo "cookie 已写入，长度 ${#BAIDU_COOKIE}"
+
+      - name: 采集（余票 + 天气 + 热度）
         env:
           COLLECT_DAYS: '8'
-          SKIP_HEAT: '1'
-          SKIP_DOUYIN: '1'
+          HEAT_DAYS: '2'
+          SKIP_DOUYIN: '1'          # 抖音要拉 Edge 浏览器，runner 上跑不了
         run: python collect.py
 
       - name: 报告结果
