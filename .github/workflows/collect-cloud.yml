@@ -81,12 +81,33 @@ jobs:
           print('总行数', c.execute('select count(*) from train_daily').fetchone()[0])
           EOF
 
+      - name: 记录云端健康状态（给外部只读查看）
+        continue-on-error: true
+        run: |
+          python - <<'EOF'
+          import json, time, urllib.request
+          url = "https://trip-oracle-v2-dcf89.containers.snapdeploy.app/health"
+          out = {"checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                 "health_url": url,
+                 "note": "本文件由 GitHub Actions 生成。容器休眠时该地址返回 503，"
+                         "下面的 http_status 就是当时的真实响应码。"}
+          try:
+              with urllib.request.urlopen(url, timeout=25) as r:
+                  out["http_status"] = r.status
+                  out["body"] = json.loads(r.read().decode() or "{}")
+          except Exception as e:
+              out["error"] = f"{type(e).__name__}: {e}"
+          with open("status.json", "w", encoding="utf-8") as f:
+              json.dump(out, f, ensure_ascii=False, indent=2)
+          print(json.dumps(out, ensure_ascii=False)[:300])
+          EOF
+
       - name: 提交并推送
         if: inputs.commit == 'true' || github.event_name == 'schedule'
         run: |
           git config user.name "trip-oracle-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add data/oracle.db
+          git add data/oracle.db status.json
           if git diff --cached --quiet; then
             echo "库没有变化，跳过提交"
             exit 0
