@@ -29,6 +29,12 @@ jobs:
   collect:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # runner 默认 UTC。fetched_at / travel_date 都取本地时间，
+      # 不设这个会写成 UTC 时间，比北京时间慢 8 小时：
+      # 库里会出现「最新快照 07:05」，还会让 picked_daily() 的
+      # 「当天 12 点前采集」判断整体错位。
+      TZ: Asia/Shanghai
     steps:
       - uses: actions/checkout@v4
         with:
