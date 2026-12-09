@@ -1,0 +1,75 @@
+name: collect-cloud
+
+# 用 GitHub 的 runner 代替本地计划任务采集 12306 余票。
+#
+# 为什么要试这个：免费容器一休眠就丢数据，本地电脑又不可能一直开着。
+# runner 每天跑一次，把库 commit 回仓库，SnapDeploy 收到 webhook 自动构建，
+# 容器上线时就带着当天的新数据——整条链路不需要任何额外密钥。
+#
+# 注意：
+#   · 热度（百度/抖音）在这里采不了：没有登录 cookie，SKIP_HEAT=1。
+#     热度仍然只能本地采 + push_heat.py 推。
+#   · 每次 commit 的 oracle.db 约 32MB，仓库会随时间变大，必要时重建历史。
+#   · 12306 是否会拒绝境外 IP，需要实测（第一次运行看日志）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 采集后提交 data/oracle.db
+        required: false
+        default: "false"
+  schedule:
+    - cron: '50 11 * * *'      # 19:50 北京时间，避开 SnapDeploy 的 20:00 整点
+
+permissions:
+  contents: write
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 采集（余票 + 天气，无热度）
+        env:
+          COLLECT_DAYS: '8'
+          SKIP_HEAT: '1'
+          SKIP_DOUYIN: '1'
+        run: python collect.py
+
+      - name: 报告结果
+        run: |
+          python - <<'EOF'
+          import sqlite3, collections
+          c = sqlite3.connect('data/oracle.db')
+          rows = c.execute("select travel_date, dest, count(*) from train_daily group by 1,2").fetchall()
+          by_date = collections.Counter()
+          for d, dest, n in rows:
+              by_date[d] += n
+          recent = sorted([d for d in by_date if d >= '2026-12-09'])
+          print('覆盖日期', len(recent), recent[:3], '...', recent[-3:] if recent else '无')
+          print('最新快照', c.execute('select max(fetched_at) from train_daily').fetchone()[0])
+          print('目的地数', len({r[1] for r in rows}))
+          print('总行数', c.execute('select count(*) from train_daily').fetchone()[0])
+          EOF
+
+      - name: 提交并推送
+        if: inputs.commit == 'true' || github.event_name == 'schedule'
+        run: |
+          git config user.name "trip-oracle-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add data/oracle.db
+          if git diff --cached --quiet; then
+            echo "库没有变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "data: 自动采集 $(date -u +%Y-%m-%d)"
+          git push
