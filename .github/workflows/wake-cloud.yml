@@ -62,12 +62,23 @@ jobs:
           exit 1
 
       - name: Smoke-test MCP handshake
+        env:
+          MCP_TOKEN: ${{ secrets.TOOL_API_TOKEN }}
         run: |
+          # 服务端 TOOL_API_TOKEN 若已开启，MCP 未带 Bearer 会返回 401。
+          # 401 说明端点活着、只是要鉴权，也算通过；有 secret 时带上做完整握手。
+          H="Accept: application/json, text/event-stream"
+          A=""
+          if [ -n "$MCP_TOKEN" ]; then A="Authorization: Bearer $MCP_TOKEN"; fi
+          body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
           code=$(curl -s -o /tmp/mcp.txt -w '%{http_code}' -m 30 \
                  -X POST "https://trip-oracle-v2-dcf89.containers.snapdeploy.app/mcp" \
-                 -H 'Content-Type: application/json' \
-                 -H 'Accept: application/json, text/event-stream' \
-                 -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' || true)
+                 -H 'Content-Type: application/json' -H "$H" ${A:+-H "$A"} \
+                 -d "$body" || true)
           echo "MCP HTTP $code"
           head -c 300 /tmp/mcp.txt 2>/dev/null || true
-          [ "$code" = "200" ] || (echo "::error::MCP 握手失败" && exit 1)
+          case "$code" in
+            200) echo "MCP 握手成功（含鉴权）";;
+            401) echo "::notice::MCP 端点存活，但需要 Bearer token；如需完整握手请配置 secret TOOL_API_TOKEN";;
+            *) echo "::error::MCP 异常（HTTP $code）"; exit 1;;
+          esac
