@@ -1029,7 +1029,7 @@ function renderChart(){
   const cB=HC_COLORS[color], cD=HC_COLORS[(color+1)%HC_COLORS.length];
   const datasets=[];
   const mk=(label,data,color,dash,extra)=>({label,data,borderColor:color,backgroundColor:color,
-    borderWidth:dash?1.2:2,tension:.3,pointRadius:0,spanGaps:true,...(extra||{})});
+    borderWidth:dash?1.2:2,tension:.3,pointRadius:dash?0:2,spanGaps:dash,...(extra||{})});
   const addFit=(srcKey,color,ax)=>{
     const segs=(v.fit&&v.fit[srcKey]&&v.fit[srcKey][selDest])||[];
     segs.forEach((sg,i)=>{
