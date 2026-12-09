@@ -35,9 +35,14 @@ from trip_oracle import store
 TZ = dt.timezone(dt.timedelta(hours=8))          # 固定东八区，不依赖容器 tzdata
 COLLECT_HOURS = [int(h) for h in os.environ.get("COLLECT_HOURS", "8,20").split(",")]
 STALE_HOURS = float(os.environ.get("STALE_HOURS", "6"))
-# 数据库同步：本机采集完把库推到公开地址，云端每次唤醒时拉一次
-DB_SYNC_URL = os.environ.get("DB_SYNC_URL", "")
-DB_SYNC_MIN_H = float(os.environ.get("DB_SYNC_MIN_H", "2"))
+# 数据库同步：本机采集完把库推到公开地址，云端每次唤醒时拉一次。
+# 2026-12-09：SnapDeploy 的容器设置面板只能改/删已有变量，不能新增，
+# 所以把默认值写进代码，环境变量留作覆盖入口。
+# DB_SYNC_MIN_H 默认改成 0：镜像里的 oracle.db 是构建时写入的，
+# mtime 就是构建时间，若按 2 小时判断，部署后头两小时会一直跳过同步。
+DB_SYNC_URL = (os.environ.get("DB_SYNC_URL")
+               or "https://raw.githubusercontent.com/NanXiang77/trip-oracle/main/data/oracle.db")
+DB_SYNC_MIN_H = float(os.environ.get("DB_SYNC_MIN_H", "0"))
 # 定时采集的最小间隔：库里数据比这更新就跳过（防止同一时段被重复唤醒后重复采）
 MIN_GAP_H = float(os.environ.get("MIN_GAP_H", "3"))
 # 唤醒补采：被外部叫醒时若数据已超过这么多小时，顺手在后台采一轮（0=关闭）
