@@ -1,0 +1,6 @@
+{
+  "checked_at": "2026-12-09 18:02:21",
+  "health_url": "https://trip-oracle-v2-dcf89.containers.snapdeploy.app/health",
+  "note": "本文件由 GitHub Actions 每天更新。容器休眠时该地址返回 503，http_status 是当时的真实响应码。",
+  "error": "HTTPError: HTTP Error 403: Forbidden"
+}
