@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 
 from . import analyze, store
-from .config import DESTINATIONS
+from .config import DESTINATIONS, VIBE
 
 PRICE = {"吉林市": 40, "四平": 30, "沈阳": 110, "哈尔滨": 210, "延吉": 165, "长白山": 150}
 HOTEL = {d["name"]: d["stay"] for d in DESTINATIONS}
@@ -99,9 +99,31 @@ def tool_get_crowd_matrix(days: int = 8, back_days: int = 0) -> dict:
     }
 
 
-def tool_recommend(days: int = 2, budget: int = 600, pref: str = "") -> dict:
-    """按"人少、便宜、天气好"给目的地排序。"""
+def tool_recommend(days: int = 2, budget: int = 600, pref: str = "", mood: str = "balanced") -> dict:
+    """按"意图匹配"推荐目的地：想热闹看热闹度，想清静看清静度。
+
+    2026-12 改造（老师反馈）：旧版把拥挤当单调减分项（越空分越高），
+    等于假设所有人都只想避峰。但热闹有热闹的价值（活动多、氛围足、
+    深夜有得吃），清静有清静的价值（放空、好拍照、花钱少）。
+
+    现在的口径：
+      · 拥挤指数仍是同一份数据，但读成两个方向——vitality / serenity；
+      · 用 mood 决定匹配哪一个，分数变成"合不合你的意"而不是"好不好"；
+      · 拥挤到买不到票 / 排队失控时，不再"换个目的地"，而是**在同目的地里换日期**。
+    这样"人多"不再是缺点，而是一个需要被安排的事实。
+    """
+    mood = (mood or "balanced").strip().lower()
+    if mood not in ("lively", "quiet", "balanced"):
+        mood = "balanced"
     m = tool_get_crowd_matrix(days)
+
+    # 抖音热度：内容侧信号（有多少人在拍、在传），跨目的地归一后才能相加
+    dy_raw: dict[str, float] = {}
+    for c in m["cells"]:
+        if c.get("heat_douyin"):
+            dy_raw[c["dest"]] = max(dy_raw.get(c["dest"], 0), c["heat_douyin"])
+    dy = analyze.log_minmax(dy_raw)
+
     out = []
     for d in DESTINATIONS:
         name = d["name"]
@@ -113,17 +135,40 @@ def tool_recommend(days: int = 2, budget: int = 600, pref: str = "") -> dict:
         idx = sum(c["crowd_index"] for c in cs) / len(cs)
         rain = max((c["rain_prob"] or 0) for c in cs)
         cost = PRICE.get(name, 100) * 2 + HOTEL.get(name, 120) * max(0, days - 1) + 90 * days
-        score = (1 - min(1, idx / 0.8)) * 45 + max(0, 1 - cost / max(budget, 1)) * 35 \
-            + max(0, 1 - rain / 100) * 20
+        vibe = VIBE.get(name, {})
+
+        v = analyze.vitality(dy.get(name, 0.5), vibe, idx)
+        s = analyze.serenity(vibe, idx, (rain or 0) / 100 * 0.6)
+        match, label = analyze.mood_match(mood, v, s)
+
+        budget_fit = max(0.0, 1 - cost / max(budget, 1))
+        wx_fit = max(0.0, 1 - (rain or 0) / 100)
+        score = 50 * match + 30 * budget_fit + 20 * wx_fit
+
+        # 可行性闸门：挤到票买不到时，问题不是"去哪儿"，是"哪天去"
+        worst = max(cs, key=lambda c: c["crowd_index"])
+        sold_ratio = (worst["soldout"] / worst["trains"]) if worst.get("trains") else 0
+        feasible = analyze.level(idx) < 5 and sold_ratio < 0.85
+        best_date = min(cs, key=lambda c: c["crowd_index"])["date"] if len(cs) > 1 else None
+
+        lv = analyze.LEVEL_TEXT.get(analyze.level(idx), "-")
+        pros, cons = analyze.reasons(vibe, v, s, lv, cost, budget, rain, mood, name)
+
         out.append({
-            "dest": name, "crowd_index": round(idx, 3),
-            "level_text": analyze.LEVEL_TEXT.get(analyze.level(idx), "-"),
+            "dest": name, "mood": mood, "mood_label": label,
+            "vitality": v, "serenity": s, "match": round(match, 3),
+            "crowd_index": round(idx, 3), "level_text": lv,
             "cost": cost, "within_budget": cost <= budget,
-            "rain_prob": rain, "fastest": min((c["min_duration"] for c in cs if c["min_duration"]), default=""),
-            "recommend_days": DAYS.get(name, 2), "score": round(score, 1),
+            "rain_prob": rain,
+            "fastest": min((c["min_duration"] for c in cs if c["min_duration"]), default=""),
+            "recommend_days": DAYS.get(name, 2),
+            "score": round(score, 1),
+            "feasible": feasible,
+            "best_date": best_date if not feasible or analyze.level(idx) >= 4 else None,
+            "pros": pros, "cons": cons,
         })
-    out.sort(key=lambda x: -x["score"])
-    return {"query": {"days": days, "budget": budget, "pref": pref}, "items": out}
+    out.sort(key=lambda x: (not x["feasible"], -x["score"]))
+    return {"query": {"days": days, "budget": budget, "pref": pref, "mood": mood}, "items": out}
 
 
 def tool_budget(dest: str, days: int = 2, holiday: bool = False) -> dict:
@@ -152,13 +197,15 @@ TOOLS_SPEC = [
     },
     {
         "name": "recommend_destinations",
-        "description": "按天数、预算、偏好推荐目的地，返回排序后的候选清单与依据",
+        "description": "按天数、预算、偏好与出行心情推荐目的地。想热闹就按热闹度排，想清静就按清静度排——同一份人流数据，两种读法",
         "parameters": {
             "type": "object",
             "properties": {
                 "days": {"type": "integer", "description": "出行天数"},
                 "budget": {"type": "integer", "description": "总预算（元）"},
-                "pref": {"type": "string", "description": "偏好：自然/城市/网红，可为空"},
+                "pref": {"type": "string", "description": "偏好：自然/城市/网红/美食/演出，可为空"},
+                "mood": {"type": "string", "enum": ["lively", "quiet", "balanced"],
+                         "description": "出行心情：lively 想热闹、quiet 想清静、balanced 都行（默认）"},
             },
             "required": ["days", "budget"],
         },

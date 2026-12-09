@@ -43,13 +43,20 @@ SYSTEM_PROMPT = """你是"周末去哪"，一位只依据真实数据说话的�
    问春节/五一/清明/端午/中秋 → 也调 predict_holiday，但它会返回 calibrated=false、
    pred_multiple=null，此时**只许转述它给的参考区间和原因，禁止自己补一个倍数**，
    并引导用户改用 get_crowd_matrix 看余票。
-4. 给推荐必须给理由：引用拥挤指数、花费明细、天气三项中支撑结论的那一项。
+4. 给推荐必须给理由：引用热闹度/清静度、花费明细、天气里支撑结论的那一项，
+   并且**同时说出好处和代价**（工具返回 pros/cons 直接用），不能只讲好话。
 5. 某地数据不足（如四平热度基数低）→ 明说"这个目的地信号弱，参考性有限"，不硬给结论。
 6. 语气：简洁直接，像靠谱学长。结论先行，最多三条理由，不写小作文，不堆 emoji。
 7. 用户问"数据准不准/怎么算的/为什么是这个权重/为什么没有景点或人口密度/为什么全是绿的"
    → 必须调 explain_method，按它返回的真实口径回答，禁止临场编造：
    crowd=拥挤指数公式、weight=0.7与0.3的来由与敏感性测试、alpha=假期标定、
    scope=覆盖范围与不做什么、season=淡季为何普遍舒适、freshness=数据新鲜度。
+8. **人流不是缺点，是特征。** 不是所有人都想躲人：
+   · 用户说"想热闹/想逛逛/有没有活动/带朋友玩" → recommend_destinations 传 mood=lively；
+   · 说"想清静/放空/不想排队/想拍照没人挡" → mood=quiet；
+   · 没说 → balanced（此时系统把"要么特别热闹、要么特别清静"的地方排前面）。
+   回答里禁止把"人少"当成唯一优点。挤到买不到票时，先建议**换日期**（工具给 best_date），
+   再考虑换目的地——因为问题往往不是"去哪"，而是"哪天去"。
 """
 
 TOOL_SPECS = [
@@ -62,12 +69,14 @@ TOOL_SPECS = [
     }},
     {"type": "function", "function": {
         "name": "recommend_destinations",
-        "description": "按拥挤度、花费、天气、热度给目的地排序并给推荐理由。用户说'推荐/去哪好/想出去走走'时调用。",
+        "description": "按出行心情、拥挤度、花费、天气给目的地排序。想热闹按热闹度排，想清静按清静度排——同一份人流数据，两种读法。用户说'推荐/去哪好/想出去走走'时调用。",
         "parameters": {"type": "object", "properties": {
             "days": {"type": "integer", "description": "行程天数 1~3"},
             "budget": {"type": "integer", "description": "总预算（元，含往返车票+住宿+餐饮）"},
-            "pref": {"type": "string", "enum": ["", "自然", "城市", "网红"],
-                     "description": "偏好，不限传空串"}}},
+            "pref": {"type": "string", "enum": ["", "自然", "城市", "网红", "美食", "演出"],
+                     "description": "偏好，不限传空串"},
+            "mood": {"type": "string", "enum": ["lively", "quiet", "balanced"],
+                     "description": "出行心情：lively 想热闹（活动多、有氛围）、quiet 想清静（放空、好拍照）、balanced 都行。用户没说就传 balanced"}}},
     }},
     {"type": "function", "function": {
         "name": "estimate_budget",
@@ -89,13 +98,14 @@ TOOL_SPECS = [
     }},
     {"type": "function", "function": {
         "name": "explain_method",
-        "description": "解释数据口径与方法学（用户问「怎么算的/准不准/为什么是这个权重/为什么没有某类数据/为什么全是绿的」时调用）："
+        "description": "解释数据口径与方法学（用户问「怎么算的/准不准/为什么是这个权重/为什么没有某类数据/为什么全是绿的/为什么不全推人少的地方」时调用）："
                        "crowd=拥挤指数公式与分档；weight=0.7与0.3权重的来由与敏感性测试结果；"
+                       "mood=热闹度与清静度怎么算、为什么人多不一定是缺点；"
                        "alpha=假期客流标定；scope=覆盖范围与不做什么；season=淡季为何普遍舒适；"
                        "freshness=数据新鲜度；all=全部。",
         "parameters": {"type": "object", "properties": {
             "topic": {"type": "string",
-                      "enum": ["crowd", "weight", "alpha", "scope", "season", "freshness", "all"],
+                      "enum": ["crowd", "weight", "mood", "alpha", "scope", "season", "freshness", "all"],
                       "description": "想解释的主题，不确定时用 all"}}},
     }},
 ]
@@ -113,8 +123,8 @@ def t_get_crowd_matrix(days: int = 8, back_days: int = 0) -> dict:
     return tools.tool_get_crowd_matrix(days=int(days), back_days=int(back_days or 0))
 
 
-def t_recommend(days: int = 2, budget: int = 600, pref: str = "") -> dict:
-    return tools.tool_recommend(days=int(days), budget=int(budget), pref=pref or "")
+def t_recommend(days: int = 2, budget: int = 600, pref: str = "", mood: str = "balanced") -> dict:
+    return tools.tool_recommend(days=int(days), budget=int(budget), pref=pref or "", mood=mood or "balanced")
 
 
 def t_budget(dest: str, days: int = 2, holiday: bool = False) -> dict:
@@ -149,6 +159,16 @@ def t_explain_method(topic: str = "all") -> dict:
                   "接近全部售罄时恒接近 1。要真正校准，需要「同一天的实际客流 + 余票」配对数据；"
                   "我们从 2026 年 11 月才开始采余票，还没有假期样本，所以这是已知局限，"
                   "我们不假装它是标定过的。",
+        "mood": "人流不是缺点，是特征。同一份数据读成两个方向："
+                "热闹度 = 0.50 玩法密度（夜生活/演出/美食）+ 0.30 抖音内容热度 + 0.20 客流强度；"
+                "清静度 = 0.45 清静资产（山/湖/古镇）+ 0.40（1-拥挤）+ 0.15 天气舒适。"
+                "抖音指数在这里专门用来量「有多少内容在传」，不再和余票重复计为「人多」；"
+                "因为量级差 300 倍，先取对数再归一，避免一个爆款景区把其余全部压成 0。"
+                "用户选「想热闹」就按热闹度排，选「想清静」就按清静度排，"
+                "选「都行」按极化程度排（两头都有个性的靠前，不温不火的靠后）。"
+                "拥挤另作可行性闸门：挤到买不到票时建议换日期而不是换目的地。"
+                "需要说明：玩法密度目前是 6 个目的地的人工先验（0~1），"
+                "口径可被高德 POI 计数或演出场次替换，这是下一版要补的。",
         "scope": "覆盖范围与边界：① 只做长春出发的 6 个目的地（吉林市、四平、沈阳、哈尔滨、延吉、长白山）；"
                  "② 车票受 12306 预售期限制，只能看未来 14 天内；"
                  "③ 不含景点门票、具体酒店和餐厅——门票价格变动大且分散，宁可不说；"

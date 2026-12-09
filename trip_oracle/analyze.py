@@ -122,3 +122,172 @@ def holiday_multiplier(d) -> float:
             if m >= (m1, d1) or m <= (m2, d2):
                 return k
     return WEEKEND_MULT.get(d.weekday(), 1.0)
+
+
+# ---------------- 热闹度 / 清静度：同一份人流数据的两种读法 ----------------
+# 背景（2026-12 老师反馈）：不是所有人都想躲人。热闹有热闹的理由——活动多、
+# 氛围足、深夜也有得吃；清静有清静的好处——能放空、好拍照、花钱少。
+# 所以"人多"不该是单调的减分项，而应该是**中性事实**，由用户意图决定它的正负。
+#
+# 两个指标用的是同一批数据，只是读取方向相反：
+#   热闹度 vitality = 抖音内容热度 + 玩法密度（夜生活/演出/美食）+ 客流强度
+#   清静度 serenity = 空（1-拥挤）+ 清静资产 + 天气舒适
+# 抖音指数在这里第一次真正派上用场：它量的不是"要去的人"，而是"有多少内容/玩法"。
+
+def minmax(vals: dict[str, float]) -> dict[str, float]:
+    """跨目的地 min-max 归一。量纲不同的热度必须先归一才能相加。"""
+    xs = [v for v in vals.values() if v is not None]
+    if len(xs) < 2:
+        return {k: 0.5 for k in vals}
+    lo, hi = min(xs), max(xs)
+    if hi - lo < 1e-9:
+        return {k: 0.5 for k in vals}
+    return {k: max(0.0, min(1.0, (v - lo) / (hi - lo))) for k, v in vals.items()}
+
+
+def log_minmax(vals: dict[str, float]) -> dict[str, float]:
+    """先取对数再归一。
+
+    抖音指数的量级差太悬殊（长白山 9.9 万、吉林市 300 出头，差 300 倍），
+    直接 min-max 会让一个极端值把其余 5 个全部压成 0，等于只看得见一个目的地。
+    取 log 后 300→5.7、9.9万→11.5，差距被压缩到 2 倍量级，排序仍然保留，
+    但不会再出现"一家独大、五家归零"。
+    """
+    import math
+    xs = [v for v in vals.values() if v and v > 0]
+    if len(xs) < 2:
+        return {k: 0.5 for k in vals}
+    logs = {k: math.log(v) for k, v in vals.items() if v and v > 0}
+    lo, hi = min(logs.values()), max(logs.values())
+    if hi - lo < 1e-9:
+        return {k: 0.5 for k in vals}
+    out = {k: max(0.0, min(1.0, (lv - lo) / (hi - lo))) for k, lv in logs.items()}
+    for k in vals:
+        out.setdefault(k, 0.0)
+    return out
+
+
+def lively_asset(vibe: dict) -> float:
+    """玩法密度：夜生活 40% + 演出/节庆 35% + 美食 25%。"""
+    v = vibe or {}
+    return round(0.40 * v.get("nightlife", 0.3) + 0.35 * v.get("events", 0.3)
+                 + 0.25 * v.get("food", 0.3), 4)
+
+
+def vitality(douyin_norm: float, vibe: dict, crowd_index: float) -> float:
+    """热闹度 0~1。
+
+    玩法密度 50%——夜生活/演出/美食的供给，是"热闹"的物理基础，最该占大头；
+    抖音内容热度 30%——有人拍、有人传，说明"有东西可玩"，但它也包含"打卡型"景区，
+            所以只做辅助，不让单一爆款把排序带偏；
+    客流 20%——真有人去才热闹得起来，这是"人多"唯一的正面用法。
+    """
+    crowd_norm = max(0.0, min(1.0, crowd_index / 0.8)) if crowd_index >= 0 else 0.5
+    return round(0.50 * lively_asset(vibe) + 0.30 * douyin_norm + 0.20 * crowd_norm, 4)
+
+
+def serenity(vibe: dict, crowd_index: float, weather_penalty: float = 0.0) -> float:
+    """清静度 0~1。
+
+    清静资产 45%（山/湖/古镇——人多也躲得开，这才是"能清静"的底子）；
+    空 40%（1-拥挤，最直接的"没人"信号）；
+    天气 15%（下雨会毁掉户外清静）。
+
+    为什么把"空"从 50% 降到 40%：淡季 12306 全线有票，所有城市的拥挤项都接近满分，
+    沈阳这种大城市会被算成"很清静"——这显然不对。清静不只是"没人抢票"，
+    更是"有没有地方可躲"，所以资产项权重要压过客流项。
+    """
+    v = vibe or {}
+    crowd_norm = max(0.0, min(1.0, crowd_index / 0.8)) if crowd_index >= 0 else 0.5
+    wx_ok = max(0.0, min(1.0, 1 - weather_penalty))
+    return round(0.40 * (1 - crowd_norm) + 0.45 * v.get("quiet", 0.5) + 0.15 * wx_ok, 4)
+
+
+def mood_label(v: float, s: float) -> str:
+    """给目的地贴一个"偏哪一头"的标签。
+
+    注意不能用 v 和 s 直接相减比较：淡季全城都松散，清静度的基线天然偏高
+    （拥挤项接近满分），减出来的差会集体偏向清静。所以改成绝对阈值判断。
+    """
+    if v >= 0.55 and s >= 0.72:
+        return "两头都占"
+    if v >= 0.55:
+        return "偏热闹"
+    if s >= 0.72:
+        return "偏清静"
+    return "两头都一般"
+
+
+def mood_match(mood: str, v: float, s: float) -> tuple[float, str]:
+    """把两个指标压成一个匹配度，并给出"这地方偏哪一头"的标签。
+
+    lively / quiet 直接取对应指标；
+    balanced 取"极化程度" 0.5+0.5×|v-s|：要么特别热闹、要么特别清静的地方
+    排前面，不温不火的中间地带排后面——没有偏好时，"有个性"本身就是价值。
+    """
+    if mood == "lively":
+        return round(v, 4), mood_label(v, s)
+    if mood == "quiet":
+        return round(s, 4), mood_label(v, s)
+    return round(0.5 + 0.5 * abs(v - s), 4), mood_label(v, s)
+
+
+def reasons(vibe: dict, v: float, s: float, level_text: str,
+            cost: int, budget: int, rain: float, mood: str, name: str = "") -> tuple[list[str], list[str]]:
+    """把分数翻译成人话：每条推荐都要说清"好在哪"和"代价是什么"。
+
+    不写死文案，全部按数据阈值生成——换目的地、换季节都成立。
+    这是"热闹不是缺点"最直接的体现：同一个目的地，在两种心情下
+    会得到不同的正面理由（热闹时说活动多，清静时说不用排队）。
+    """
+    pros: list[str] = []
+    cons: list[str] = []
+    if mood == "lively":
+        if vibe.get("events", 0) >= 0.75:
+            pros.append("演出/节庆集中，周末档期密")
+        if vibe.get("nightlife", 0) >= 0.7:
+            pros.append("夜生活足，晚上 10 点后还有得逛")
+        if vibe.get("food", 0) >= 0.8:
+            pros.append("美食密集，适合边走边吃")
+        if v >= 0.6 and not pros:
+            pros.append(f"热闹度 {v:.2f}，人气和玩法都够")
+        if not pros:
+            pros.append(f"人流压力小，{name}适合慢慢逛" if v < 0.4 else "人气适中，不算冷清")
+        if level_text in ("拥挤", "很挤"):
+            cons.append(f"拥挤等级「{level_text}」，热门点位要排队")
+        if cost > budget:
+            cons.append(f"比预算高 ¥{cost - budget}")
+        if rain >= 50:
+            cons.append(f"降雨概率 {rain:.0f}%")
+        if not cons:
+            cons.append("人流适中，热闹但不至于挤")
+    elif mood == "quiet":
+        if s >= 0.65:
+            pros.append(f"清静度 {s:.2f}，能放空、拍照不用躲人")
+        if level_text in ("舒适", "较舒适"):
+            pros.append(f"拥挤「{level_text}」，边走边停不用排队")
+        if cost <= budget:
+            pros.append(f"¥{cost} 在预算内，住宿也便宜")
+        if vibe.get("nightlife", 0.5) < 0.4:
+            cons.append("晚上 8 点后基本没夜生活")
+        if vibe.get("events", 0.5) < 0.35:
+            cons.append("活动少，行程得自己安排")
+        if rain >= 50:
+            cons.append(f"降雨概率 {rain:.0f}%，户外清静打折")
+        if not pros:
+            pros.append("人流压力小，行程弹性大")
+        if not cons:
+            cons.append("配套一般，别指望太多可选项")
+    else:
+        if v - s >= 0.1:
+            pros.append(f"偏热闹（热闹度 {v:.2f}）：活动、夜宵都齐")
+            cons.append("人多，需要提前订票和位子")
+        elif s - v >= 0.1:
+            pros.append(f"偏清静（清静度 {s:.2f}）：适合什么都不干")
+            cons.append("可玩的项目少，适合短停")
+        else:
+            pros.append("热闹与清静都不极端，容错高")
+            cons.append("没有特别突出的亮点")
+        if cost > budget:
+            cons.append(f"比预算高 ¥{cost - budget}")
+    return pros[:3], cons[:3]

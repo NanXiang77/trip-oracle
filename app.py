@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from trip_oracle import analyze, store
 from trip_oracle.collectors import weather as weather_mod
-from trip_oracle.config import DESTINATIONS, FORECAST_DAYS
+from trip_oracle.config import DESTINATIONS, FORECAST_DAYS, VIBE
 
 PORT = int(os.environ.get("DASHBOARD_PORT") or "8901")
 HOST = os.environ.get("DASHBOARD_HOST") or "127.0.0.1"
@@ -324,22 +324,43 @@ def replay_matrix(replay_date: str) -> dict:
     }
 
 
-def recommend(days: int = 2, budget: int = 600, pref: str = "") -> list[dict]:
-    """推荐逻辑：拥挤度 × 花费 × 天气 × 偏好 × 热度动量，加权打分。
+def douyin_norm() -> dict[str, float]:
+    """抖音指数跨目的地归一（先取对数）。
 
-    天气按类别评分（analyze.weather_flag）：降雨减分、强降雨重减、
-    降雪对"自然"型目的地（冬季）加分、对城市型轻减——游客可能是奔着雪去的。
-    花费 = 往返车票 ×2 + 住宿 ×(天数-1) + 餐饮 90/天，明细一并返回。
+    抖音量的是"有多少内容在传"，是热闹度的内容侧证据；但它量级差 300 倍，
+    必须先取 log 再归一，否则一个爆款景区会把其余目的地全压成 0。
     """
+    raw: dict[str, float] = {}
+    for r in store.latest_heat("douyin_index"):
+        d = r.get("dest")
+        if d and r.get("heat"):
+            raw[d] = max(raw.get(d, 0), r["heat"])
+    return analyze.log_minmax(raw)
+
+
+def recommend(days: int = 2, budget: int = 600, pref: str = "", mood: str = "balanced") -> list[dict]:
+    """推荐逻辑：意图匹配 × 花费 × 天气。
+
+    2026-12 改造：拥挤不再是一律减分。同一份人流数据读成两个指标——
+    热闹度 vitality（玩法密度 + 抖音内容热度 + 客流）与清静度 serenity
+    （空 + 清静资产 + 天气），按 mood 决定匹配哪一个：
+      lively 想热闹 / quiet 想清静 / balanced 都行（取"极化程度"，有性格的排前面）。
+    拥挤作为可行性闸门：挤到票买不到时提示"换日期"，而不是"换个地方"。
+    """
+    mood = (mood or "balanced").strip().lower()
+    if mood not in ("lively", "quiet", "balanced"):
+        mood = "balanced"
     m = build_matrix()
     heat = heat_stats()
+    dy = douyin_norm()
     dates = m["dates"][:days] if days else m["dates"][:2]
     month = date.today().month
     out = []
     for name in m["dests"]:
         if pref and pref not in TAGS.get(name, []):
             continue
-        cells = [m["cell"][f"{name}|{d}"] for d in dates if f"{name}|{d}" in m["cell"]]
+        pairs = [(d, m["cell"][f"{name}|{d}"]) for d in dates if f"{name}|{d}" in m["cell"]]
+        cells = [c for _, c in pairs]
         if not cells:
             continue
         idx = sum(c["index"] for c in cells) / len(cells)
@@ -363,25 +384,44 @@ def recommend(days: int = 2, budget: int = 600, pref: str = "") -> list[dict]:
         # 热度动量：0 → 中性 0.5，±50% → 0/1，封顶防极端值
         heat_factor = max(0.0, min(1.0, 0.5 + h["momentum"]))
         wx_factor = max(0.0, min(1.0, 1 - wx_penalty))
-        score = (1 - min(1, idx / 0.8)) * 40 + max(0, 1 - cost / max(budget, 1)) * 30 \
-            + wx_factor * 15 + heat_factor * 15
+
+        vibe = VIBE.get(name, {})
+        v = analyze.vitality(dy.get(name, 0.5), vibe, idx)
+        s = analyze.serenity(vibe, idx, wx_penalty)
+        match, label = analyze.mood_match(mood, v, s)
+
+        budget_fit = max(0.0, 1 - cost / max(budget, 1))
+        score = 50 * match + 30 * budget_fit + 20 * wx_factor
+        worst = max(cells, key=lambda c: c["index"])
+        sold_ratio = (worst["soldout"] / worst["known"]) if worst.get("known") else 0
+        feasible = analyze.level(idx) < 5 and sold_ratio < 0.85
+        best_date = min(pairs, key=lambda p: p[1]["index"])[0] if len(pairs) > 1 else None
+
         arrow = "↑" if h["momentum"] > 0.05 else ("↓" if h["momentum"] < -0.05 else "→")
+        lv_text = analyze.LEVEL_TEXT.get(analyze.level(idx), "-")
+        rain_val = max([w["rain"] for d in dates
+                        if (w := m["weather"].get(f"{name}|{d}"))
+                        and w["rain"] is not None] or [0])
+        pros, cons = analyze.reasons(vibe, v, s, lv_text, cost, budget, rain_val or 0, mood, name)
         out.append({
             "name": name, "crowd": round(idx, 3), "level": analyze.level(idx),
-            "level_text": analyze.LEVEL_TEXT.get(analyze.level(idx), "-"),
+            "level_text": lv_text,
+            "mood": mood, "mood_label": label,
+            "vitality": round(v, 3), "serenity": round(s, 3), "match": round(match, 3),
+            "pros": pros, "cons": cons,
             "cost": cost, "cost_detail": {"transport": transport, "stay": stay, "food": food,
                                           "uplift": uplift},
-            "rain": max([w["rain"] for d in dates
-                         if (w := m["weather"].get(f"{name}|{d}"))
-                         and w["rain"] is not None] or [0]),
+            "rain": rain_val,
             "weather": "；".join(flags) if flags else (
                 (m["weather"].get(f"{name}|{dates[0]}") or {}).get("text", "-")),
             "heat": h["recent"], "heat_momentum": h["momentum"],
             "duration": min((c["min_duration"] for c in cells if c["min_duration"]), default=""),
             "score": round(score, 1),
             "within_budget": cost <= budget,
+            "feasible": feasible,
+            "best_date": best_date if (not feasible or analyze.level(idx) >= 4) else None,
         })
-    out.sort(key=lambda x: -x["score"])
+    out.sort(key=lambda x: (not x["feasible"], -x["score"]))
     return out
 
 
@@ -411,6 +451,14 @@ def chat_reply(text: str) -> dict:
         pref = "网红"
     else:
         pref = ""
+
+    # 出行心情：热闹 / 清静 / 都行。老师反馈的核心——不是所有人都想躲人。
+    if any(k in t for k in ("热闹", "氛围", "活动多", "嗨", "有人气")):
+        mood = "lively"
+    elif any(k in t for k in ("清静", "清净", "安静", "放空", "不排队", "人少点", "躲人")):
+        mood = "quiet"
+    else:
+        mood = "balanced"
 
     # 1) 点名目的地 → 单地详解
     dest = next((d["name"] for d in DESTINATIONS if d["name"] in t), None)
@@ -481,15 +529,19 @@ def chat_reply(text: str) -> dict:
         return {"reply": "\n".join(lines)}
 
     # 2) 未点名 → 推荐排序
-    items = recommend(days, budget, pref)
+    items = recommend(days, budget, pref, mood)
     if not items:
         return {"reply": "这个偏好下暂时没有匹配的目的地数据，换个偏好或放宽预算试试。"}
     top = items[0]
-    lines = [f"按你的意向（{days} 天 / 预算 {budget} 元"
-             + (f" / 偏好{'看雪' if snow else pref or '不限'}）" if (snow or pref) else "）"),
-             f"首推 **{top['name']}**：拥挤 {top['crowd']:.2f}（{top['level_text']}），"
-             f"预计 {top['cost']} 元（车票 {top['cost_detail']['transport']} + 住宿 "
-             f"{top['cost_detail']['stay']} + 餐饮 {top['cost_detail']['food']}），天气：{top['weather']}"]
+    mood_text = {"lively": "想热闹", "quiet": "想清静", "balanced": "都行"}[mood]
+    lines = [f"按你的意向（{days} 天 / 预算 {budget} 元 / {mood_text}"
+             + (f" / 偏好{'看雪' if snow else pref}）" if (snow or pref) else "）"),
+             f"首推 **{top['name']}**（{top['mood_label']}）：热闹度 {top['vitality']:.2f}、"
+             f"清静度 {top['serenity']:.2f}，拥挤 {top['crowd']:.2f}（{top['level_text']}），"
+             f"预计 {top['cost']} 元，天气：{top['weather']}",
+             "为什么：" + "；".join(top["pros"]) + "。代价：" + "；".join(top["cons"]) + "。"]
+    if not top["feasible"] and top.get("best_date"):
+        lines.append(f"这两天票已经很紧，换到 {top['best_date'][5:]} 去比换地方划算。")
     alts = [x["name"] for x in items[1:3] if x["within_budget"] or not top["within_budget"]]
     if alts:
         lines.append(f"备选：{'、'.join(alts)}")
@@ -677,6 +729,15 @@ PAGE = """<!doctype html>
   .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
   .card{background:#121820;border:1px solid var(--line);border-radius:10px;padding:14px}
   .card h3{margin:0 0 8px;font-size:15px}
+  .bar{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--sub);margin:4px 0}
+  .bar>span{width:44px;flex:none}
+  .bar>div{flex:1;height:6px;border-radius:3px;background:#1b2431;overflow:hidden}
+  .bar i{display:block;height:6px;background:var(--accent)}
+  .bar>b{width:30px;text-align:right;color:var(--text);font-weight:500}
+  .why{font-size:11.5px;line-height:1.75;margin-top:8px;border-top:1px solid var(--line);padding-top:7px}
+  .why .p{color:#7fd1a5;display:block}
+  .why .c{color:#e0a26a;display:block}
+  .gate{margin-top:7px;font-size:11.5px;color:#e0a26a;background:#241c14;border:1px solid #4a3826;border-radius:6px;padding:5px 8px}
   .tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:10px;
        background:#1e2836;color:#9fb4cc;margin-right:6px}
   .row{display:flex;justify-content:space-between;font-size:13px;color:var(--sub);margin-top:5px}
@@ -776,6 +837,12 @@ PAGE = """<!doctype html>
   </div>
 
   <div class="panel">
+    <div class="chipbar" id="moods">
+      <span class="note" style="margin:0 8px 0 0">这次想</span>
+      <label class="chip"><input type="radio" name="mood" value="lively">热闹点：活动多、有氛围</label>
+      <label class="chip on"><input type="radio" name="mood" value="balanced" checked>都行：看性价比</label>
+      <label class="chip"><input type="radio" name="mood" value="quiet">清静点：能放空、好拍照</label>
+    </div>
     <form id="f">
       <select id="days"><option value="2">2 天</option><option value="1">当天</option><option value="3">3 天</option></select>
       <select id="pref"><option value="">不限偏好</option><option value="自然">自然</option>
@@ -848,14 +915,23 @@ async function load(){
       +'按同日其它城市水平借估并给出区间——不是判定为"不挤"，而是"无法确认，可能同样挤"。':'');
   rec();
 }
+let mood='balanced';
+document.getElementById('moods').addEventListener('click',e=>{
+  const lab=e.target.closest('label.chip'); if(!lab)return;
+  mood=lab.querySelector('input').value;
+  [...document.querySelectorAll('#moods .chip')].forEach(x=>x.classList.toggle('on',x===lab));
+  rec();
+});
 async function rec(){
   const days=document.getElementById('days').value;
   const pref=document.getElementById('pref').value;
   const budget=document.getElementById('budget').value;
-  const r=await (await fetch(`/api/recommend?days=${days}&pref=${encodeURIComponent(pref)}&budget=${budget}`)).json();
+  const r=await (await fetch(`/api/recommend?days=${days}&pref=${encodeURIComponent(pref)}&budget=${budget}&mood=${mood}`)).json();
   document.getElementById('cards').innerHTML=r.map((x,i)=>`
     <div class="card">
-      <h3>${i+1}. ${x.name} <span class="tag">${x.level_text}</span></h3>
+      <h3>${i+1}. ${x.name} <span class="tag">${x.level_text}</span> <span class="tag">${x.mood_label}</span></h3>
+      <div class="bar"><span>热闹度</span><div><i style="width:${(x.vitality*100).toFixed(0)}%"></i></div><b>${x.vitality.toFixed(2)}</b></div>
+      <div class="bar"><span>清静度</span><div><i style="width:${(x.serenity*100).toFixed(0)}%"></i></div><b>${x.serenity.toFixed(2)}</b></div>
       <div class="row"><span>拥挤指数</span><b>${x.crowd.toFixed(2)}</b></div>
       <div class="row"><span>最快车程</span><b>${x.duration}</b></div>
       <div class="row"><span>预计花费</span><b class="${x.within_budget?'':'bad'}">¥${x.cost}${x.within_budget?'':' 超预算'}</b></div>
@@ -863,8 +939,10 @@ async function rec(){
         <b>¥${x.cost_detail.transport} / ¥${x.cost_detail.stay} / ¥${x.cost_detail.food}</b></div>
       <div class="row"><span>天气</span><b>${x.weather} · 降雨 ${x.rain==null?'-':x.rain+'%'}</b></div>
       <div class="row"><span>搜索热度</span><b>${x.heat}${x.heat_momentum>0.05?' ↑':(x.heat_momentum<-0.05?' ↓':' →')}近7天，较前7天${x.heat_momentum>=0?'+':''}${Math.round(x.heat_momentum*100)}%</b></div>
-      <div class="row"><span>综合得分</span><b>${x.score}</b></div>
-    </div>`).join('') || '<div class="note">没有符合条件的目的地</div>';
+      <div class="row"><span>匹配度</span><b>${x.match.toFixed(2)} × 50 + 花费 × 30 + 天气 × 20 = ${x.score}</b></div>
+      <div class="why">${x.pros.map(p=>'<span class="p">+ '+p+'</span>').join('')}${x.cons.map(c=>'<span class="c">− '+c+'</span>').join('')}</div>
+      ${x.feasible?'':`<div class="gate">这两天票已经很紧，换到 ${x.best_date?x.best_date.slice(5):'别的日期'} 去，比换地方划算</div>`}
+    </div>`).join('') || '<div class="note">没有符合条件的目的地（或该时段还没有采集数据）</div>';
 }
 document.getElementById('f').addEventListener('submit',e=>{e.preventDefault();rec();});
 document.getElementById('mf').addEventListener('submit',e=>{e.preventDefault();
@@ -1182,7 +1260,8 @@ class Handler(BaseHTTPRequestHandler):
             days = int((q.get("days") or ["2"])[0])
             budget = int((q.get("budget") or ["600"])[0])
             pref = (q.get("pref") or [""])[0]
-            return self._send(200, json.dumps(recommend(days, budget, pref), ensure_ascii=False))
+            mood = (q.get("mood") or ["balanced"])[0]
+            return self._send(200, json.dumps(recommend(days, budget, pref, mood), ensure_ascii=False))
         if u.path == "/api/heat":
             q = urllib.parse.parse_qs(u.query)
             return self._send(200, json.dumps(
