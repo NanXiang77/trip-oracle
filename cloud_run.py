@@ -41,7 +41,7 @@ STALE_HOURS = float(os.environ.get("STALE_HOURS", "6"))
 # DB_SYNC_MIN_H 默认改成 0：镜像里的 oracle.db 是构建时写入的，
 # mtime 就是构建时间，若按 2 小时判断，部署后头两小时会一直跳过同步。
 DB_SYNC_URL = (os.environ.get("DB_SYNC_URL")
-               or "https://raw.githubusercontent.com/NanXiang77/trip-oracle/main/data/oracle.db")
+               or "https://raw.githubusercontent.com/NanXiang77/trip-oracle/data/data/oracle.db")
 DB_SYNC_MIN_H = float(os.environ.get("DB_SYNC_MIN_H", "0"))
 # 定时采集的最小间隔：库里数据比这更新就跳过（防止同一时段被重复唤醒后重复采）
 MIN_GAP_H = float(os.environ.get("MIN_GAP_H", "3"))

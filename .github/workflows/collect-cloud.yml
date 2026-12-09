@@ -3,13 +3,11 @@ name: collect-cloud
 # 用 GitHub 的 runner 代替本地计划任务采集 12306 余票。
 #
 # 为什么要试这个：免费容器一休眠就丢数据，本地电脑又不可能一直开着。
-# runner 每天跑一次，把库 commit 回仓库，SnapDeploy 收到 webhook 自动构建，
-# 容器上线时就带着当天的新数据——整条链路不需要任何额外密钥。
+# runner 每天采集一次，把数据库快照发布到 data 分支。
+# data-prev 保留上一份快照；两条分支不保留提交历史。
 #
 # 注意：
-#   · 热度（百度/抖音）在这里采不了：没有登录 cookie，SKIP_HEAT=1。
-#     热度仍然只能本地采 + push_heat.py 推。
-#   · 每次 commit 的 oracle.db 约 32MB，仓库会随时间变大，必要时重建历史。
+#   · 百度热度使用 BAIDU_COOKIE secret；抖音仍由本机采集和推送。
 #   · 12306 是否会拒绝境外 IP，需要实测（第一次运行看日志）。
 
 on:
@@ -29,6 +27,9 @@ jobs:
   collect:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:
+      group: collect-cloud-database
+      cancel-in-progress: false
     env:
       # runner 默认 UTC。fetched_at / travel_date 都取本地时间，
       # 不设这个会写成 UTC 时间，比北京时间慢 8 小时：
@@ -43,6 +44,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: 恢复最新数据分支
+        run: |
+          set -eu
+          remote=$(git ls-remote --heads origin refs/heads/data)
+          if [ -z "$remote" ]; then
+            echo "数据分支尚未创建，使用 main 中的初始数据库"
+            echo "DATA_BASE=" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          git fetch origin refs/heads/data:refs/remotes/origin/data
+          echo "DATA_BASE=$(git rev-parse refs/remotes/origin/data)" >> "$GITHUB_ENV"
+          git show origin/data:data/oracle.db > data/oracle.db
+          python -c "import sqlite3; c=sqlite3.connect('data/oracle.db'); assert c.execute('pragma quick_check').fetchone()[0] == 'ok'; assert c.execute('select count(*) from train_daily').fetchone()[0] > 0"
 
       - name: 准备百度指数（可选，取决于 secret 是否配置）
         env:
@@ -102,15 +117,36 @@ jobs:
           print(json.dumps(out, ensure_ascii=False)[:300])
           EOF
 
-      - name: 提交并推送
+      - name: 发布数据库快照
         if: inputs.commit == 'true' || github.event_name == 'schedule'
         run: |
+          set -eu
           git config user.name "trip-oracle-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add data/oracle.db status.json
-          if git diff --cached --quiet; then
-            echo "库没有变化，跳过提交"
-            exit 0
+          old="$DATA_BASE"
+          prev=$(git ls-remote --heads origin refs/heads/data-prev | cut -f1)
+          index=$(mktemp)
+          rm "$index"
+          export GIT_INDEX_FILE="$index"
+          git read-tree --empty
+          git add -f data/oracle.db status.json
+          tree=$(git write-tree)
+          new=$(printf 'data: snapshot %s\n' "$(date +%F)" | git commit-tree "$tree")
+          if [ -n "$old" ]; then
+            git push --atomic origin \
+              --force-with-lease="refs/heads/data:$old" \
+              --force-with-lease="refs/heads/data-prev:$prev" \
+              "$new:refs/heads/data" "$old:refs/heads/data-prev"
+          else
+            git push origin --force-with-lease=refs/heads/data: "$new:refs/heads/data"
           fi
-          git commit -m "data: 自动采集 $(date -u +%Y-%m-%d)"
-          git push
+          rm -f "$index"
+
+      - name: 更新主分支健康状态
+        if: inputs.commit == 'true' || github.event_name == 'schedule'
+        run: |
+          git add status.json
+          if ! git diff --cached --quiet; then
+            git commit -m "status: 更新云端健康状态"
+            git push origin HEAD:main
+          fi
