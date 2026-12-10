@@ -1,6 +1,20 @@
 {
-  "checked_at": "2026-12-09 18:51:10",
+  "checked_at": "2026-12-10 09:55:11",
   "health_url": "https://trip-oracle-v2-dcf89.containers.snapdeploy.app/health",
-  "note": "本文件由 GitHub Actions 生成。容器休眠时该地址返回 503，下面的 http_status 就是当时的真实响应码。",
-  "error": "HTTPError: HTTP Error 403: Forbidden"
+  "http_status": 200,
+  "attempts": 4,
+  "body": {
+    "ok": true,
+    "service": "trip-oracle-tools",
+    "tools": [
+      "get_crowd_matrix",
+      "recommend_destinations",
+      "estimate_budget",
+      "predict_holiday",
+      "explain_method"
+    ],
+    "latest_snapshot": "2026-12-09 18:50:01",
+    "auth": true,
+    "mcp": "/mcp"
+  }
 }
