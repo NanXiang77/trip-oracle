@@ -1,8 +1,8 @@
 {
-  "checked_at": "2026-12-10 09:55:11",
+  "checked_at": "2026-12-11 12:56:59",
   "health_url": "https://trip-oracle-v2-dcf89.containers.snapdeploy.app/health",
   "http_status": 200,
-  "attempts": 4,
+  "attempts": 3,
   "body": {
     "ok": true,
     "service": "trip-oracle-tools",
@@ -13,7 +13,7 @@
       "predict_holiday",
       "explain_method"
     ],
-    "latest_snapshot": "2026-12-09 18:50:01",
+    "latest_snapshot": "2026-12-10 09:54:13",
     "auth": true,
     "mcp": "/mcp"
   }
