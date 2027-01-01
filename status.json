@@ -1,0 +1,20 @@
+{
+  "checked_at": "2027-01-02 03:12:31",
+  "health_url": "https://trip-oracle-v2-dcf89.containers.snapdeploy.app/health",
+  "http_status": 200,
+  "attempts": 4,
+  "body": {
+    "ok": true,
+    "service": "trip-oracle-tools",
+    "tools": [
+      "get_crowd_matrix",
+      "recommend_destinations",
+      "estimate_budget",
+      "predict_holiday",
+      "explain_method"
+    ],
+    "latest_snapshot": "2027-01-01 03:11:07",
+    "auth": true,
+    "mcp": "/mcp"
+  }
+}
